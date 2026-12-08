@@ -114,31 +114,43 @@ The session name comes from the first of these that is set:
 1. `--session <name>`, before or after the command.
 2. The `ABX_SESSION` environment variable.
 3. The agent that runs the command. Under Claude Code, Codex, Cursor's agent,
-   Gemini CLI, opencode, Amp or Droid, abx names the session after that agent
-   process (`agent-<pid>`), so every agent gets its own tabs with no setup.
-   This detection works on macOS and Linux.
+   Gemini CLI, opencode, Amp or Droid, abx names the session after the nearest
+   such agent process among the caller's ancestors (`agent-<pid>`), so every
+   agent process gets its own tabs with no setup. A wrapper such as `timeout`,
+   `make` or a script between the agent and abx does not change the name. This
+   detection works on macOS and Linux.
 
 `--session off` or `ABX_SESSION=off` (or an empty value) turns sessions off for
 that call. `--tab-id <n>` and `BROWSE_TAB` still pick one exact tab and take
 precedence over any session. A call that resolves to no session, such as one
 from your own terminal, uses the shared active tab exactly as before.
 
+Because detection is automatic, an agent no longer reads the shared tab by
+default. An agent that should work on the page a person opened there has to
+pass `--session off`. Agents that run inside one process, such as the subagents
+of one Claude Code session, share that process's session.
+
 Inside a session:
 
-- The first command opens a new tab for the session. abx reports the tab on
-  stderr, so stdout stays the command's own output.
+- The first command opens a new, blank tab for the session, so a read before
+  the first `goto` returns an empty page. abx reports the new tab on stderr,
+  and stdout stays the command's own output.
 - `goto`, `text`, `click`, `chain` and every other page command act on the
   session's active tab. The shared active tab does not move.
 - `tabs` lists the session's own tabs. `newtab` adds one and makes it the
   session's active tab. `tab <id>` and `closetab [id]` accept only the
   session's own tabs.
 - If the session's tab is gone, the next command fails and names the page it
-  was on, so a read never returns a blank page by mistake. `goto` or `newtab`
+  was on instead of silently reading a new blank tab. `goto` or `newtab`
   continues on a new tab.
+- `skill run` started from a session runs the skill on the session's active
+  tab.
 
 Sessions separate tabs only. Cookies, storage, the user agent, the viewport and
 dialogs stay shared by the whole browser, and browser-wide commands such as
-`state load` and `useragent` still affect every session.
+`state load` and `useragent` still affect every session: `state load` replaces
+every tab, and while `useragent` or `viewport --scale` rebuilds the browser
+context a command from another session can fail and need a retry.
 
 The daemon drops a session that has not run a command for 120 minutes and keeps
 at most 16 sessions. A new session beyond that replaces the one used least
