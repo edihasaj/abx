@@ -24,8 +24,29 @@ describe('extractSession', () => {
 });
 
 describe('harness walk', () => {
-  test('skips shells to the first other ancestor', () => {
+  test('skips shells to the nearest agent ancestor', () => {
     expect(harnessOf(400, under('claude'))).toEqual({ pid: 200, comm: 'claude' });
+  });
+  test('a wrapper between the shell and the agent does not name the session', () => {
+    // 600 sh -> 500 <wrapper> -> 400 zsh -> 200 claude -> 1
+    for (const wrapper of ['timeout', 'xargs', 'make', 'python3.12', 'node']) {
+      const lookup = table({ 600: [500, 'sh'], 500: [400, wrapper], 400: [200, 'zsh'], 200: [1, 'claude'] });
+      expect(autoSessionName({}, 600, lookup)).toBe('agent-200');
+      expect(autoSessionName({ CLAUDECODE: '1' }, 600, lookup)).toBe('agent-200');
+    }
+  });
+  test('wrapped and unwrapped calls of one agent share a session, with or without CLAUDECODE', () => {
+    const lookup = table({ 600: [500, 'sh'], 500: [400, 'timeout'], 400: [200, 'zsh'], 700: [200, 'zsh'], 200: [1, 'codex'] });
+    expect(autoSessionName({}, 600, lookup)).toBe(autoSessionName({}, 700, lookup));
+  });
+  test('the nearest agent wins when agents are nested', () => {
+    const lookup = table({ 600: [500, 'zsh'], 500: [400, 'codex'], 400: [200, 'zsh'], 200: [1, 'claude'] });
+    expect(autoSessionName({ CLAUDECODE: '1' }, 600, lookup)).toBe('agent-500');
+  });
+  test('Claude Code under a version name: a wrapper is still skipped', () => {
+    const lookup = table({ 600: [500, 'sh'], 500: [400, 'timeout'], 400: [200, 'zsh'], 200: [1, '2.1.38'] });
+    expect(autoSessionName({ CLAUDECODE: '1' }, 600, lookup)).toBe('agent-200');
+    expect(autoSessionName({}, 600, lookup)).toBeUndefined();
   });
   test('a known agent harness names the session by its pid', () => {
     for (const h of ['claude', 'codex', 'cursor-agent']) expect(autoSessionName({}, 400, under(h))).toBe('agent-200');
