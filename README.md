@@ -146,6 +146,7 @@ whole page.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). Parts of abx derive from gstack's `browse` tool;
+see [NOTICE.md](NOTICE.md).
 
 Author: [Edi Hasaj](https://edihasaj.com).
