@@ -21,6 +21,8 @@ import { addConsoleEntry, addNetworkEntry, addDialogEntry, networkBuffer, type D
 import { validateNavigationUrl } from './url-validation';
 import { TabSession, type RefEntry } from './tab-session';
 import { stateRoot } from "./config";
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { SESSION_OWNER_PREFIX } from './session-tabs';
 
 export type { RefEntry };
 
@@ -52,8 +54,18 @@ export interface BrowserState {
      * In-memory only.
      */
     owner?: string;
+    /** The tab's id when the state was saved, so a session can follow it across a rebuild. In-memory only. */
+    tabId?: number;
   }>;
 }
+
+/**
+ * The tabs one session request runs on. `owner` is the tab-ownership key of
+ * the session (`session:<name>`) and `tabId` its active tab. The object lives
+ * as long as the session, so a tab switch made by one request is still in
+ * effect for the next.
+ */
+export interface TabScope { tabId: number; owner: string }
 
 export class BrowserManager {
   private browser: Browser | null = null;
@@ -66,6 +78,15 @@ export class BrowserManager {
   private pages: Map<number, Page> = new Map();
   private tabSessions: Map<number, TabSession> = new Map();
   private activeTabId: number = 0;
+  /**
+   * The session scope of the request being handled, if it named a session.
+   * Inside it every active-tab lookup, after any await, resolves to the
+   * session's own tab and never moves activeTabId, which stays the shared
+   * active tab of callers without a session.
+   */
+  private readonly tabScope = new AsyncLocalStorage<TabScope>();
+  /** Old tab id → its id after a context rebuild, so a session follows its tab. */
+  private restoredTabIds = new Map<number, number>();
   private nextTabId: number = 1;
   private extraHeaders: Record<string, string> = {};
   private customUserAgent: string | null = null;
@@ -605,19 +626,34 @@ export class BrowserManager {
       normalizedUrl = await validateNavigationUrl(url);
     }
 
+    const scope = this.tabScope.getStore();
+    const activeBefore = this.activeTabId;
     const page = await this.context.newPage();
-    const id = this.nextTabId++;
-    this.pages.set(id, page);
-    this.tabSessions.set(id, new TabSession(page));
-    this.activeTabId = id;
+    // Headed mode registers every new page from the context's 'page' event and
+    // makes it the shared active tab. A session adopts that registration and
+    // puts the shared active tab back where it was.
+    let id = scope ? [...this.pages].find(([, p]) => p === page)?.[0] : undefined;
+    const adopted = id !== undefined;
+    if (id === undefined) {
+      id = this.nextTabId++;
+      this.pages.set(id, page);
+      this.tabSessions.set(id, new TabSession(page));
+    }
+    if (scope) {
+      scope.tabId = id;
+      if (adopted && this.activeTabId === id) this.activeTabId = activeBefore;
+    } else {
+      this.activeTabId = id;
+    }
 
     // Record tab ownership for multi-agent isolation
-    if (clientId) {
-      this.tabOwnership.set(id, clientId);
+    const owner = clientId ?? scope?.owner;
+    if (owner) {
+      this.tabOwnership.set(id, owner);
     }
 
     // Wire up console/network/dialog capture
-    this.wirePageEvents(page);
+    if (!adopted) this.wirePageEvents(page);
 
     if (normalizedUrl) {
       await page.goto(normalizedUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
@@ -627,30 +663,43 @@ export class BrowserManager {
   }
 
   async closeTab(id?: number): Promise<void> {
-    const tabId = id ?? this.activeTabId;
+    const scope = this.tabScope.getStore();
+    const tabId = id ?? this.getActiveTabId();
     const page = this.pages.get(tabId);
     if (!page) throw new Error(`Tab ${tabId} not found`);
+    if (scope) this.assertOwnedByScope(scope, tabId);
 
     await page.close();
     this.pages.delete(tabId);
     this.tabSessions.delete(tabId);
     this.tabOwnership.delete(tabId);
 
-    // Switch to another tab if we closed the active one
+    // Switch to another tab if we closed the active one. The shared active
+    // tab never lands on a session's tab: callers without a session would
+    // then drive that session's page.
     if (tabId === this.activeTabId) {
-      const remaining = [...this.pages.keys()];
-      if (remaining.length > 0) {
-        this.activeTabId = remaining[remaining.length - 1];
+      const fallback = this.newestSharedTab();
+      if (fallback !== undefined) {
+        this.activeTabId = fallback;
       } else {
-        // No tabs left — create a new blank one
-        await this.newTab();
+        // No shared tab left — create a new blank one. It belongs to nobody,
+        // even when a session closed the last tab.
+        await this.outsideScope(() => this.newTab());
       }
     }
+    // A session that closed its own active tab moves to its newest other tab,
+    // if it has one (resolveScopeTab), and to nothing otherwise.
   }
 
   switchTab(id: number, opts?: { bringToFront?: boolean }): void {
     if (!this.tabSessions.has(id)) throw new Error(`Tab ${id} not found`);
-    this.activeTabId = id;
+    const scope = this.tabScope.getStore();
+    if (scope) {
+      this.assertOwnedByScope(scope, id);
+      scope.tabId = id;
+    } else {
+      this.activeTabId = id;
+    }
     // Only bring to front when explicitly requested (user-initiated tab switch).
     // Internal tab pinning (BROWSE_TAB) should NOT steal focus.
     if (opts?.bringToFront !== false) {
@@ -704,7 +753,79 @@ export class BrowserManager {
   }
 
   getActiveTabId(): number {
-    return this.activeTabId;
+    const scope = this.tabScope.getStore();
+    return scope ? this.resolveScopeTab(scope) : this.activeTabId;
+  }
+
+  // ─── Session tab scope (see session-tabs.ts) ────────────────
+
+  /** Run fn with every active-tab lookup bound to the session scope. */
+  runInTab<T>(scope: TabScope, fn: () => Promise<T>): Promise<T> {
+    return this.tabScope.run(scope, fn);
+  }
+
+  /**
+   * The session's active tab. A tab that a context rebuild replaced is
+   * followed to its new id; a tab that is gone or no longer the session's
+   * falls back to the session's newest tab. The result may be a tab that no
+   * longer exists when the session has none left.
+   */
+  resolveScopeTab(scope: TabScope): number {
+    for (let hops = 0; hops < 64 && !this.pages.has(scope.tabId) && this.restoredTabIds.has(scope.tabId); hops++) {
+      scope.tabId = this.restoredTabIds.get(scope.tabId)!;
+    }
+    if (!this.pages.has(scope.tabId) || this.tabOwnership.get(scope.tabId) !== scope.owner) {
+      const owned = this.tabsOwnedBy(scope.owner);
+      if (owned.length > 0) scope.tabId = owned[owned.length - 1];
+    }
+    return scope.tabId;
+  }
+
+  /** The newest open tab that no session owns: where the shared active tab goes when its tab closes. */
+  private newestSharedTab(): number | undefined {
+    const shared = [...this.pages.keys()].filter((id) => !this.tabOwnership.get(id)?.startsWith(SESSION_OWNER_PREFIX));
+    return shared[shared.length - 1];
+  }
+
+  /** Run fn as a caller without a session, for tabs that must belong to nobody. */
+  private outsideScope<T>(fn: () => Promise<T>): Promise<T> {
+    return this.tabScope.run(undefined as unknown as TabScope, fn);
+  }
+
+  private assertOwnedByScope(scope: TabScope, tabId: number): void {
+    if (this.tabOwnership.get(tabId) === scope.owner) return;
+    throw new Error(
+      `Tab ${tabId} is not one of this session's tabs (${scope.owner}). ` +
+      'Run "tabs" to list them, or pass --session off to work on the shared tabs.'
+    );
+  }
+
+  hasTab(tabId: number): boolean {
+    return this.pages.has(tabId);
+  }
+
+  tabUrl(tabId: number): string | null {
+    return this.pages.get(tabId)?.url() ?? null;
+  }
+
+  /** Open tabs owned by `owner`, oldest first. */
+  tabsOwnedBy(owner: string): number[] {
+    return [...this.tabOwnership]
+      .filter(([id, o]) => o === owner && this.pages.has(id))
+      .map(([id]) => id)
+      .sort((a, b) => a - b);
+  }
+
+  /** Drop `owner`'s claim on its tabs without closing them. Returns the released ids. */
+  releaseTabsOwnedBy(owner: string): number[] {
+    const released: number[] = [];
+    for (const [tabId, o] of this.tabOwnership) {
+      if (o === owner) {
+        this.tabOwnership.delete(tabId);
+        released.push(tabId);
+      }
+    }
+    return released;
   }
 
   getTabCount(): number {
@@ -757,14 +878,23 @@ export class BrowserManager {
     this.tabOwnership.set(tabId, toClientId);
   }
 
-  async getTabListWithTitles(): Promise<Array<{ id: number; url: string; title: string; active: boolean }>> {
-    const tabs: Array<{ id: number; url: string; title: string; active: boolean }> = [];
+  /**
+   * Open tabs with their titles. Inside a session scope this is the session's
+   * own tabs; otherwise it is every tab, as it always was.
+   */
+  async getTabListWithTitles(): Promise<Array<{ id: number; url: string; title: string; active: boolean; owner: string | null }>> {
+    const scope = this.tabScope.getStore();
+    const activeId = this.getActiveTabId();
+    const tabs: Array<{ id: number; url: string; title: string; active: boolean; owner: string | null }> = [];
     for (const [id, page] of this.pages) {
+      const owner = this.tabOwnership.get(id) ?? null;
+      if (scope && owner !== scope.owner) continue;
       tabs.push({
         id,
         url: page.url(),
         title: await page.title().catch(() => ''),
-        active: id === this.activeTabId,
+        active: id === activeId,
+        owner,
       });
     }
     return tabs;
@@ -773,7 +903,7 @@ export class BrowserManager {
   // ─── Session Access ────────────────────────────────────────
   /** Get the TabSession for the active tab. */
   getActiveSession(): TabSession {
-    const session = this.tabSessions.get(this.activeTabId);
+    const session = this.tabSessions.get(this.getActiveTabId());
     if (!session) throw new Error('No active page. Use "browse goto <url>" first.');
     return session;
   }
@@ -1016,6 +1146,7 @@ export class BrowserManager {
         loadedHtml: loaded?.html,
         loadedHtmlWaitUntil: loaded?.waitUntil,
         owner,
+        tabId: id,
       });
     }
 
@@ -1050,6 +1181,7 @@ export class BrowserManager {
       const newSession = new TabSession(page);
       this.tabSessions.set(id, newSession);
       this.wirePageEvents(page);
+      if (saved.tabId !== undefined) this.restoredTabIds.set(saved.tabId, id);
 
       // Restore tab ownership for the new ID — preserves scoped-agent isolation
       // across context recreation (viewport --scale, user-agent change, handoff).
@@ -1102,13 +1234,14 @@ export class BrowserManager {
 
     // If no pages were saved, create a blank one
     if (this.pages.size === 0) {
-      await this.newTab();
+      await this.outsideScope(() => this.newTab());
     } else {
       this.activeTabId = activeId ?? [...this.pages.keys()][0];
     }
 
-    // Clear refs — pages are new, locators are stale
-    this.clearRefs();
+    // Clear refs — pages are new, locators are stale. A session whose tabs
+    // were all replaced (state load) has no active tab left to clear.
+    if (this.tabSessions.has(this.getActiveTabId())) this.clearRefs();
   }
 
   /**
@@ -1169,7 +1302,7 @@ export class BrowserManager {
           contextOptions.userAgent = this.customUserAgent;
         }
         this.context = await this.browser!.newContext(contextOptions);
-        await this.newTab();
+        await this.outsideScope(() => this.newTab());
         this.clearRefs();
       } catch {
         // If even the fallback fails, we're in trouble — but browser is still alive
@@ -1322,6 +1455,9 @@ export class BrowserManager {
       await this.restoreState(state);
       this.isHeaded = true;
       this.dialogAutoAccept = false;  // User controls dialogs in headed mode
+      // A session hands off its own tab, which is not the shared active tab
+      // the window opens on: bring it forward for the person taking over.
+      if (this.tabScope.getStore()) this.getPage().bringToFront().catch(() => {});
 
       // 4. Close old headless browser (fire-and-forget)
       oldBrowser.removeAllListeners('disconnected');
@@ -1387,7 +1523,7 @@ export class BrowserManager {
           // If the closed tab was active, switch to another
           if (this.activeTabId === id) {
             const remaining = [...this.pages.keys()];
-            this.activeTabId = remaining.length > 0 ? remaining[remaining.length - 1] : 0;
+            this.activeTabId = this.newestSharedTab() ?? (remaining.length > 0 ? remaining[remaining.length - 1] : 0);
           }
           break;
         }

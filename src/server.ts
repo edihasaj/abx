@@ -17,6 +17,7 @@ import { BrowserManager } from './browser-manager';
 import { handleReadCommand } from './read-commands';
 import { handleWriteCommand } from './write-commands';
 import { handleMetaCommand } from './meta-commands';
+import { runInRequestTab } from './session-tabs';
 import { handleCookiePickerRoute, hasActivePicker } from './cookie-picker-routes';
 import { sanitizeExtensionUrl } from './sidebar-utils';
 import { COMMAND_DESCRIPTIONS, PAGE_CONTENT_COMMANDS, DOM_CONTENT_COMMANDS, wrapUntrustedContent, canonicalizeCommand, buildUnknownCommandError, ALL_COMMANDS } from './commands';
@@ -580,7 +581,7 @@ interface CommandResult {
  *   skipActivity: true when called from chain (chain emits 1 event for all subcommands)
  *   chainDepth: recursion guard — reject nested chains (depth > 0 means inside a chain)
  */
-async function handleCommandInternal(
+async function handleCommandInternalImpl(
   body: { command: string; args?: string[]; tabId?: number },
   tokenInfo?: TokenInfo | null,
   opts?: { skipRateCheck?: boolean; skipActivity?: boolean; chainDepth?: number },
@@ -922,6 +923,20 @@ async function handleCommandInternal(
     if (hint) errorMsg += '\n' + hint;
     return { status: 500, result: JSON.stringify({ error: errorMsg }), json: true };
   }
+}
+
+/**
+ * Every caller (single command, batch loop, chain and tab-each subcommands)
+ * goes through this wrapper. A request that names a session runs on that
+ * session's own tabs (session-tabs.ts); any other request falls straight
+ * through to handleCommandInternalImpl.
+ */
+function handleCommandInternal(
+  body: { command: string; args?: string[]; tabId?: number; session?: string; sessionAuto?: boolean },
+  tokenInfo?: TokenInfo | null,
+  opts?: { skipRateCheck?: boolean; skipActivity?: boolean; chainDepth?: number },
+): Promise<CommandResult> {
+  return runInRequestTab(browserManager, body, tokenInfo, () => handleCommandInternalImpl(body, tokenInfo, opts));
 }
 
 /** HTTP wrapper — converts CommandResult to Response */
@@ -1839,7 +1854,7 @@ async function start() {
             continue;
           }
           const cr = await handleCommandInternal(
-            { command: cmd.command, args: cmd.args, tabId: cmd.tabId },
+            { command: cmd.command, args: cmd.args, tabId: cmd.tabId, session: cmd.session ?? body.session },
             tokenInfo,
             { skipRateCheck: true, skipActivity: true },
           );
