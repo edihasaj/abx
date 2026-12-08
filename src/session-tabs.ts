@@ -113,7 +113,9 @@ export function createSessionTabs(opts: { now?: () => number; env?: NodeJS.Proce
   /** Make room for session `name` by dropping the least recently used idle session. */
   async function makeRoom(host: SessionHost, name: string): Promise<boolean> {
     const others = [...sessions].filter(([n]) => n !== name);
-    if (others.length < numberFromEnv('ABX_MAX_SESSIONS', DEFAULT_MAX_SESSIONS)) return true;
+    const configured = numberFromEnv('ABX_MAX_SESSIONS', DEFAULT_MAX_SESSIONS);
+    // A limit below 1 would refuse every session; treat it as unset.
+    if (others.length < (configured >= 1 ? configured : DEFAULT_MAX_SESSIONS)) return true;
     const idle = others
       .filter(([, r]) => r.inFlight === 0 && !r.opening)
       .sort((a, b) => a[1].lastUsed - b[1].lastUsed)[0];
@@ -155,7 +157,7 @@ export function createSessionTabs(opts: { now?: () => number; env?: NodeJS.Proce
         record = { tabId: 0, owner: SESSION_OWNER_PREFIX + name, lastUsed: now(), inFlight: 0, lastUrl: '', opening: null };
         sessions.set(name, record);
         await openTab(host, name, record);
-        notice = `session ${name} uses tab ${record.tabId}`;
+        notice = `session ${name} uses new blank tab ${record.tabId}; the shared tab is untouched (--session off uses it)`;
       } else if (record.opening) {
         await record.opening;
       } else if (!host.hasTab(host.resolveScopeTab(record))) {

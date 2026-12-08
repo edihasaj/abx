@@ -1136,7 +1136,8 @@ export async function handleMetaCommand(
       if (port === undefined) {
         throw new Error('skill command requires daemonPort in MetaCommandOpts (server bug)');
       }
-      return await handleSkillCommand(args, { port });
+      const tabId = bm.sessionTabId();
+      return await handleSkillCommand(args, { port, ...(tabId !== undefined ? { tabId } : {}) });
     }
 
     case 'cdp': {

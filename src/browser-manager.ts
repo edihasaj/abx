@@ -514,11 +514,23 @@ export class BrowserManager {
 
     // Track user-created tabs automatically (Cmd+T, link opens in new tab, etc.)
     this.context.on('page', (page) => {
+      const activeBefore = this.activeTabId;
       const id = this.nextTabId++;
       this.pages.set(id, page);
       this.tabSessions.set(id, new TabSession(page));
       this.activeTabId = id;
       this.wirePageEvents(page);
+      // A popup opened by a session's page belongs to that session and must
+      // not become the shared active tab.
+      page.opener().then((opener) => {
+        const openerId = opener ? [...this.pages].find(([, p]) => p === opener)?.[0] : undefined;
+        const owner = openerId === undefined ? undefined : this.tabOwnership.get(openerId);
+        if (!owner?.startsWith(SESSION_OWNER_PREFIX) || !this.pages.has(id)) return;
+        this.tabOwnership.set(id, owner);
+        if (this.activeTabId === id) {
+          this.activeTabId = this.pages.has(activeBefore) ? activeBefore : (this.newestSharedTab() ?? 0);
+        }
+      }).catch(() => {});
       // Inject indicator on the new tab
       page.evaluate(indicatorScript).catch(() => {});
       console.log(`[abx] New tab detected (id=${id}, total=${this.pages.size})`);
@@ -677,7 +689,10 @@ export class BrowserManager {
     // Switch to another tab if we closed the active one. The shared active
     // tab never lands on a session's tab: callers without a session would
     // then drive that session's page.
-    if (tabId === this.activeTabId) {
+    // The page 'close' handler usually runs during page.close() and has
+    // already moved the shared active tab; when only session tabs were left it
+    // pointed it at nothing, and this opens the blank shared tab.
+    if (tabId === this.activeTabId || (this.pages.size > 0 && !this.pages.has(this.activeTabId))) {
       const fallback = this.newestSharedTab();
       if (fallback !== undefined) {
         this.activeTabId = fallback;
@@ -758,6 +773,12 @@ export class BrowserManager {
   }
 
   // ─── Session tab scope (see session-tabs.ts) ────────────────
+
+  /** The calling session's active tab, or undefined for a caller without a session. */
+  sessionTabId(): number | undefined {
+    const scope = this.tabScope.getStore();
+    return scope ? this.resolveScopeTab(scope) : undefined;
+  }
 
   /** Run fn with every active-tab lookup bound to the session scope. */
   runInTab<T>(scope: TabScope, fn: () => Promise<T>): Promise<T> {
@@ -1522,8 +1543,8 @@ export class BrowserManager {
           console.log(`[abx] Tab closed (id=${id}, remaining=${this.pages.size})`);
           // If the closed tab was active, switch to another
           if (this.activeTabId === id) {
-            const remaining = [...this.pages.keys()];
-            this.activeTabId = this.newestSharedTab() ?? (remaining.length > 0 ? remaining[remaining.length - 1] : 0);
+            // Never a session's tab: callers without a session would drive it.
+            this.activeTabId = this.newestSharedTab() ?? 0;
           }
           break;
         }

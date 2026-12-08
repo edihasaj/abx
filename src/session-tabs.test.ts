@@ -6,6 +6,7 @@
 import { describe, expect, test } from 'bun:test';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { TabScope } from './browser-manager';
+import { buildSpawnEnv } from './browser-skill-commands';
 import {
   createSessionTabs, DEFAULT_IDLE_MINUTES, DEFAULT_MAX_SESSIONS, SESSION_NOTICE_HEADER,
   type SessionHost, type SessionRequest, type SessionResult,
@@ -144,7 +145,7 @@ describe('two sessions', () => {
     const { run } = setup();
     const first = await run('url', { session: 'a' });
     expect(first.result).toMatch(/^url@\d+$/);
-    expect(first.headers?.[SESSION_NOTICE_HEADER]).toMatch(/^session a uses tab \d+$/);
+    expect(first.headers?.[SESSION_NOTICE_HEADER]).toMatch(/^session a uses new blank tab \d+;/);
     expect((await run('url', { session: 'a' })).headers).toBeUndefined();
   });
 });
@@ -269,6 +270,12 @@ describe('the session limit', () => {
     expect(host.tabsOwnedBy('session:c')).toHaveLength(1);
   });
 
+  test('a limit below 1 falls back to the default instead of refusing every session', async () => {
+    const { run } = setup({ ABX_MAX_SESSIONS: '0' });
+    expect((await run('url', { session: 'a' })).status).toBe(200);
+    expect((await run('url', { session: 'b' })).status).toBe(200);
+  });
+
   test('existing sessions keep working at the limit', async () => {
     const { run } = setup({ ABX_MAX_SESSIONS: '2' });
     await run('url', { session: 'a' });
@@ -339,5 +346,17 @@ describe('who may name a session', () => {
       expect(error(r).code).toBe('ABX_SESSION_INVALID');
     }
     expect(host.tabs.size).toBe(1);
+  });
+});
+
+describe('a skill started from a session', () => {
+  const base = { trusted: false, port: 4321, skillToken: 'tok' };
+
+  test('is pinned to the session tab', () => {
+    expect(buildSpawnEnv({ ...base, tabId: 7 }).BROWSE_TAB).toBe('7');
+  });
+
+  test('without a session the untrusted environment carries no tab', () => {
+    expect(buildSpawnEnv(base).BROWSE_TAB).toBeUndefined();
   });
 });

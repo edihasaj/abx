@@ -205,7 +205,7 @@ describe.skipIf(!chromeReady)('per-session tabs on one daemon', () => {
     const r = await abx(d, ['url', '--session', 'fresh']);
     expect(r.code).toBe(0);
     expect(r.stdout).toBe('about:blank\n');
-    expect(r.stderr).toMatch(/\[abx\] session fresh uses tab \d+/);
+    expect(r.stderr).toMatch(/\[abx\] session fresh uses new blank tab \d+/);
   });
 
   test('10. a session whose only tab was closed from outside refuses reads until goto reopens it', async () => {
@@ -227,6 +227,21 @@ describe.skipIf(!chromeReady)('per-session tabs on one daemon', () => {
     const r = await abx(d, ['url', '--session', 'bad name']);
     expect(r.code).toBe(1);
     expect(r.stderr).toContain('Invalid session name');
+  });
+
+  test('12. closing the last shared tab opens a blank shared tab instead of landing on a session tab', async () => {
+    // Every tab but the root one belongs to a session by now.
+    const before = (await abx(d, ['tabs'])).stdout.trimEnd().split('\n');
+    expect(before.filter(l => !l.includes('(session:'))).toEqual([`→ [${rootId}] root — ${origin()}/`]);
+    expect((await abx(d, ['closetab'])).code).toBe(0);
+
+    const active = (await abx(d, ['tabs'])).stdout.split('\n').find(l => l.startsWith('→ '));
+    expect(active).toMatch(/^→ \[\d+\] .* — about:blank$/);
+
+    expect((await abx(d, ['goto', page('shared2')])).code).toBe(0);
+    expect((await abx(d, ['url'])).stdout).toBe(`${page('shared2')}\n`);
+    expect((await abx(d, ['url', '--session', 'a'])).stdout).toBe(`${page('d')}\n`);
+    expect((await abx(d, ['url', '--session', 'b'])).stdout).toBe(`${page('b')}\n`);
   });
 });
 
