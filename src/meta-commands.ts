@@ -10,6 +10,7 @@ import { handleDomainSkillCommand } from './domain-skill-commands';
 import { handleSkillCommand } from './browser-skill-commands';
 import { validateNavigationUrl } from './url-validation';
 import { checkScope, type TokenInfo } from './token-registry';
+import { SESSION_OWNER_PREFIX } from './session-tabs';
 import { validateOutputPath, validateReadPath, SAFE_DIRECTORIES, escapeRegExp } from './path-security';
 // Re-export for backward compatibility (tests import from meta-commands)
 export { validateOutputPath, escapeRegExp } from './path-security';
@@ -257,7 +258,7 @@ export async function handleMetaCommand(
     case 'tabs': {
       const tabs = await bm.getTabListWithTitles();
       return tabs.map(t =>
-        `${t.active ? '→ ' : '  '}[${t.id}] ${t.title || '(untitled)'} — ${t.url}`
+        `${t.active ? '→ ' : '  '}[${t.id}] ${t.title || '(untitled)'} — ${t.url}${t.owner?.startsWith(SESSION_OWNER_PREFIX) ? ` (${t.owner})` : ''}`
       ).join('\n');
     }
 
@@ -1135,7 +1136,8 @@ export async function handleMetaCommand(
       if (port === undefined) {
         throw new Error('skill command requires daemonPort in MetaCommandOpts (server bug)');
       }
-      return await handleSkillCommand(args, { port });
+      const tabId = bm.sessionTabId();
+      return await handleSkillCommand(args, { port, ...(tabId !== undefined ? { tabId } : {}) });
     }
 
     case 'cdp': {

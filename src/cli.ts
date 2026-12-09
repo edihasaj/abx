@@ -19,6 +19,8 @@ import { parseProxyConfig, computeConfigHash, ProxyConfigError } from './proxy-c
 import { redactProxyUrl } from './proxy-redact';
 import { VERSION } from './version';
 import { stopExistingServer } from './stop-server';
+import { chooseSession, extractSession, systemProcLookup, type ProcLookup } from './session-name';
+import { SESSION_NOTICE_HEADER } from './session-tabs';
 import {
   buildWindowsServerLauncher,
   findBrowserInstaller,
@@ -458,15 +460,41 @@ export function extractTabId(args: string[]): { tabId: number | undefined; args:
 }
 
 // ─── Command Dispatch ──────────────────────────────────────────
-async function sendCommand(state: ServerState, command: string, args: string[], retries = 0): Promise<void> {
-  // Precedence: CLI --tab-id flag > BROWSE_TAB env var.
-  // make-pdf always passes --tab-id; human users typically rely on BROWSE_TAB
-  // (set by sidebar-agent per-tab) or the active tab.
+/**
+ * The /command request body. `args` may still carry --tab-id; it is stripped
+ * here, so a retry can pass the caller's original args.
+ *
+ * Precedence: --tab-id > BROWSE_TAB > --session > ABX_SESSION > the agent
+ * harness the call runs under (session-name.ts). A call that resolves to no
+ * tab and no session sends neither and uses the shared active tab.
+ */
+export function buildCommandBody(
+  command: string,
+  args: string[],
+  opts: { sessionFlag?: string; env?: NodeJS.ProcessEnv; parentPid?: number; lookup?: ProcLookup } = {},
+): { command: string; args: string[]; tabId?: number; session?: string; sessionAuto?: boolean } {
+  const env = opts.env ?? process.env;
   const extracted = extractTabId(args);
-  args = extracted.args;
-  const envTab = process.env.BROWSE_TAB;
+  const envTab = env.BROWSE_TAB;
   const tabId = extracted.tabId ?? (envTab ? parseInt(envTab, 10) : undefined);
-  const body = JSON.stringify({ command, args, ...(tabId !== undefined && !isNaN(tabId) ? { tabId } : {}) });
+  const hasTab = tabId !== undefined && !isNaN(tabId);
+  const { session, auto } = chooseSession({
+    hasTab,
+    flag: opts.sessionFlag,
+    env,
+    parentPid: opts.parentPid ?? process.ppid,
+    lookup: opts.lookup ?? systemProcLookup(),
+  });
+  return {
+    command,
+    args: extracted.args,
+    ...(hasTab ? { tabId } : {}),
+    ...(session ? { session, ...(auto ? { sessionAuto: true } : {}) } : {}),
+  };
+}
+
+async function sendCommand(state: ServerState, command: string, args: string[], retries = 0): Promise<void> {
+  const body = JSON.stringify(buildCommandBody(command, args, { sessionFlag: _globalFlags?.session }));
 
   try {
     const resp = await fetch(`http://127.0.0.1:${state.port}/command`, {
@@ -490,6 +518,9 @@ async function sendCommand(state: ServerState, command: string, args: string[], 
     }
 
     const text = await resp.text();
+    // Session notices go to stderr so stdout stays the command's own output.
+    const notice = resp.headers.get(SESSION_NOTICE_HEADER);
+    if (notice) console.error(`[abx] ${notice}`);
 
     if (resp.ok) {
       process.stdout.write(text);
@@ -692,6 +723,8 @@ export interface GlobalFlags {
   configHash: string;
   /** Redacted form of proxyUrl, safe for logs. */
   redactedProxyUrl: string;
+  /** Value of --session, wherever it appeared in argv; undefined when absent. */
+  session?: string;
 }
 
 /**
@@ -727,6 +760,9 @@ export function extractGlobalFlags(rawArgs: string[], env: NodeJS.ProcessEnv): G
     if (arg === '--headed') { headed = true; continue; }
     out.push(arg);
   }
+  // --session <name> may sit before or after the command. Stripping it here
+  // keeps it out of every command's own arguments.
+  const sessionFlag = extractSession(out);
 
   // Compose the canonical proxyUrl with creds resolved from argv+env.
   let canonicalProxyUrl: string | null = null;
@@ -745,11 +781,12 @@ export function extractGlobalFlags(rawArgs: string[], env: NodeJS.ProcessEnv): G
   }
 
   return {
-    args: out,
+    args: sessionFlag.args,
     proxyUrl: canonicalProxyUrl,
     headed,
     configHash: computeConfigHash({ proxyUrl: canonicalProxyUrl, headed }),
     redactedProxyUrl: redactProxyUrl(canonicalProxyUrl),
+    ...(sessionFlag.session !== undefined ? { session: sessionFlag.session } : {}),
   };
 }
 
@@ -1036,6 +1073,9 @@ Live Chrome:    live <cmd> [args]    drive your real Chrome via CDP (:9222)
                 live --tab <id> <cmd>  act on one tab (ids from live tabs)
 Multi-step:     chain (reads JSON from stdin)
 Tabs:           tabs | tab <id> | newtab [url] | closetab [id]
+                --session <name> | ABX_SESSION=<name>: this caller's own tabs
+                (agents get one session per agent process, not on Windows;
+                --session off or ABX_SESSION=off uses the shared tabs)
 Server:         status | cookie <n>=<v> | header <n>:<v>
                 useragent <str> | stop | restart
 Dialogs:        dialog-accept [text] | dialog-dismiss

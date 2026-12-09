@@ -38,6 +38,8 @@ const MAX_STDOUT_BYTES = 1024 * 1024; // 1 MB
 export interface SkillCommandContext {
   /** Daemon port the skill should connect back to. */
   port: number;
+  /** The calling session's active tab, when the command came from a session. */
+  tabId?: number;
   /** Optional override of tier paths (tests pass synthetic dirs). */
   tiers?: TierPaths;
 }
@@ -156,6 +158,7 @@ async function handleRun(args: string[], ctx: SkillCommandContext): Promise<stri
     trusted: skill.frontmatter.trusted,
     timeoutSeconds,
     port: ctx.port,
+    tabId: ctx.tabId,
   });
 
   if (result.exitCode !== 0 || result.timedOut || result.truncated) {
@@ -224,6 +227,8 @@ export interface SpawnSkillOptions {
   trusted: boolean;
   timeoutSeconds: number;
   port: number;
+  /** Tab the skill's commands are pinned to (a session's active tab). */
+  tabId?: number;
 }
 
 export interface SpawnSkillResult {
@@ -257,6 +262,7 @@ export async function spawnSkill(opts: SpawnSkillOptions): Promise<SpawnSkillRes
       trusted: opts.trusted,
       port: opts.port,
       skillToken: tokenInfo.token,
+      tabId: opts.tabId,
     });
     const scriptPath = path.join(opts.skill.dir, 'script.ts');
     if (!fs.existsSync(scriptPath)) {
@@ -358,6 +364,7 @@ interface BuildEnvOptions {
   trusted: boolean;
   port: number;
   skillToken: string;
+  tabId?: number;
 }
 
 export function buildSpawnEnv(opts: BuildEnvOptions): Record<string, string> {
@@ -397,6 +404,11 @@ export function buildSpawnEnv(opts: BuildEnvOptions): Record<string, string> {
   // Inject the daemon connection (always last so callers can't override).
   out.ABX_PORT = String(opts.port);
   out.ABX_SKILL_TOKEN = opts.skillToken;
+  // A skill started from a session works on that session's tab. Its scoped
+  // token cannot name a session, so the tab is pinned by id; browse-client
+  // reads BROWSE_TAB. Without a session the variable is passed through or
+  // scrubbed exactly as before.
+  if (opts.tabId !== undefined) out.BROWSE_TAB = String(opts.tabId);
 
   return out;
 }
