@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Package an existing release tag on this Mac, and optionally publish it.
+#
+# This repeats the `release` job of .github/workflows/release.yml without a
+# GitHub-hosted macOS runner. Use it when the hosted runner does not start, or
+# to avoid paying for one. The tag must already exist (the workflow's `bump`
+# job creates it, or tag by hand after bumping src/version.ts).
+#
+#   scripts/release-local 0.1.16            # test, build and package only
+#   scripts/release-local 0.1.16 --publish  # also create the GitHub release
+#                                           # and update the Homebrew tap
+set -euo pipefail
+
+usage() { echo "Usage: scripts/release-local <version> [--publish]" >&2; exit 2; }
+
+[ $# -ge 1 ] || usage
+version="${1#v}"
+publish=0
+[ "${2:-}" = "--publish" ] && publish=1
+[ $# -le 2 ] || usage
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || usage
+
+repo="edihasaj/abx"
+tap_repo="edihasaj/homebrew-abx"
+root="$(git -C "$(dirname "$0")/.." rev-parse --show-toplevel)"
+tag="v${version}"
+worktree="${root}-worktrees/release-${tag}"
+tap_dir="${ABX_TAP_DIR:-$(dirname "$root")/homebrew-abx}"
+name="abx-${version}-macos-universal.tar.gz"
+
+for tool in bun lipo gh shasum; do
+  command -v "$tool" >/dev/null || { echo "release-local: $tool is not on PATH" >&2; exit 1; }
+done
+
+git -C "$root" fetch --quiet origin --tags
+git -C "$root" rev-parse --verify --quiet "refs/tags/${tag}" >/dev/null ||
+  { echo "release-local: tag ${tag} does not exist" >&2; exit 1; }
+
+if [ ! -d "$worktree" ]; then
+  mkdir -p "$(dirname "$worktree")"
+  git -C "$root" worktree add --quiet --detach "$worktree" "$tag"
+fi
+[ "$(git -C "$worktree" rev-parse HEAD)" = "$(git -C "$root" rev-parse "${tag}^{commit}")" ] ||
+  { echo "release-local: ${worktree} is not at ${tag}" >&2; exit 1; }
+
+scratch="$(mktemp -d /tmp/abx-release.XXXXXX)"
+trap 'rm -rf "$scratch"' EXIT
+
+cd "$worktree"
+# A package built by an earlier run for this tag is reused, so the usual flow
+# is: package, inspect, then rerun with --publish. Delete the tarball to rebuild.
+if [ -f "$name" ] && [ "$(pkg/abx --version 2>/dev/null | tr -d '[:space:]')" = "$version" ]; then
+  echo "Reusing ${worktree}/${name}"
+else
+  export PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
+  bun install --frozen-lockfile
+  bun test
+
+  rm -rf pkg
+  mkdir -p pkg
+  # Thin CLI (no Playwright) as a universal binary.
+  bun build --compile --target=bun-darwin-arm64 src/cli.ts --outfile "$scratch/abx-arm64"
+  bun build --compile --target=bun-darwin-x64 src/cli.ts --outfile "$scratch/abx-x64"
+  lipo -create "$scratch/abx-arm64" "$scratch/abx-x64" -output pkg/abx
+  chmod +x pkg/abx
+  # Server bundle; Playwright stays external because it reads its own package
+  # files from node_modules at runtime.
+  bun build src/server.ts --target bun --external playwright --external playwright-core --outfile pkg/abx-server.js
+  # Live-Chrome driver, run under node against the vendored node_modules.
+  bun build src/live.ts --target node --format esm --packages external --outfile pkg/live.mjs
+  # Runtime dependencies without browsers; `abx install-browser` fetches Chromium.
+  cp package.json bun.lock pkg/
+  (cd pkg && bun install --production --frozen-lockfile)
+  rm -f pkg/package.json pkg/bun.lock
+
+  got="$(pkg/abx --version | tr -d '[:space:]')"
+  [ "$got" = "$version" ] || { echo "release-local: binary reports ${got}, expected ${version}" >&2; exit 1; }
+  archs="$(lipo -archs pkg/abx)"
+  [[ "$archs" == *arm64* && "$archs" == *x86_64* ]] ||
+    { echo "release-local: binary is not universal (${archs})" >&2; exit 1; }
+
+  tar -C pkg -czf "$name" abx abx-server.js live.mjs node_modules
+fi
+sha="$(shasum -a 256 "$name" | awk '{print $1}')"
+echo "Packaged ${worktree}/${name}"
+echo "sha256 ${sha}"
+
+if [ "$publish" -ne 1 ]; then
+  echo "Not published. Rerun with --publish to create the release and update the tap."
+  exit 0
+fi
+
+if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
+  echo "release-local: GitHub release ${tag} already exists" >&2
+  exit 1
+fi
+gh release create "$tag" "$name" --repo "$repo" --title "$tag" --generate-notes
+
+url="https://github.com/${repo}/releases/download/${tag}/${name}"
+if [ -d "$tap_dir/.git" ]; then
+  git -C "$tap_dir" pull --quiet --ff-only
+else
+  git clone --quiet "https://github.com/${tap_repo}.git" "$tap_dir"
+fi
+formula="$tap_dir/Formula/abx.rb"
+/usr/bin/sed -i '' -E \
+  -e "s#^  url \".*\"#  url \"${url}\"#" \
+  -e "s#^  sha256 \".*\"#  sha256 \"${sha}\"#" \
+  -e "s#^  version \".*\"#  version \"${version}\"#" \
+  -e "/^  revision [0-9]+$/d" \
+  -e "s#assert_match \"[^\"]*\", shell_output#assert_match \"${version}\", shell_output#" \
+  "$formula"
+git -C "$tap_dir" add Formula/abx.rb
+git -C "$tap_dir" commit --quiet -m "abx ${version}"
+git -C "$tap_dir" push --quiet origin HEAD:main
+echo "Published ${tag} and updated ${tap_repo}."
+echo "Remove the build worktree when done: git -C ${root} worktree remove --force ${worktree}"

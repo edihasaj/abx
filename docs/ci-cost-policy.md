@@ -24,6 +24,16 @@ rerun old paid jobs, or enable a workflow merely to check its configuration.
 Release/package workflows remain disabled after this change. Explicit native
 builds still incur normal GitHub charges; this is not a zero-dollar account cap.
 
+## Local release
+
+`scripts/release-local <version> [--publish]` packages an existing tag on a
+local Mac with the same commands as the workflow's `release` job, and with
+`--publish` creates the GitHub release and updates `edihasaj/homebrew-abx`.
+Version 0.1.16 was released this way on 9 December 2026: the workflow's `bump`
+job created the tag, then GitHub cancelled the Mac job before it started with
+"The configuration 'macos-14-arm64-us-default' is not supported". Prefer the
+local script; the workflow's `runs-on: macos-14` is unchanged and unverified.
+
 
 ## Local verification
 

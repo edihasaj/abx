@@ -25,6 +25,11 @@ GitHub release and Homebrew update steps.
 gh workflow run release.yml -R edihasaj/abx --ref production -f run_native=true -f publish=true
 ```
 
+`scripts/release-local <version>` repeats the workflow's Mac packaging on a
+local Mac from an existing tag, at no Actions cost. It tests, builds the
+universal binary and writes the tarball; rerun it with `--publish` to create
+the GitHub release and update the Homebrew tap.
+
 ## Installation
 
 ```sh
