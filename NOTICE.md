@@ -3,8 +3,10 @@
 Parts of abx derive from the `browse` tool in gstack
 (<https://github.com/garrytan/gstack>, directory `browse/`), which is
 distributed under the MIT License. abx began as a fork of that tool and has
-since diverged. The upstream copyright and permission notice are reproduced
-below, as its licence requires.
+since diverged. Later upstream work is ported selectively: per-session tabs
+(`src/session-name.ts`, `src/session-tabs.ts` and the tab scope in
+`src/browser-manager.ts`) were ported in December 2026. The upstream copyright
+and permission notice are reproduced below, as its licence requires.
 
 abx itself is distributed under the MIT License in [LICENSE](LICENSE).
 

@@ -157,6 +157,9 @@ function spawnClaude(cols: number, rows: number, onData: (chunk: Buffer) => void
     BROWSE_STATE_FILE: STATE_FILE,
     BROWSE_NO_AUTOSTART: '1',
     BROWSE_HEADED: '1',
+    // This claude drives the tab the person is looking at, so it must not get
+    // an automatic session of its own.
+    ABX_SESSION: '',
     TERM: 'xterm-256color',
     COLORTERM: 'truecolor',
   };
