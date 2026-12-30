@@ -12,6 +12,16 @@ abx is one corner of an agent fleet alongside
 [**guiport**](https://github.com/edihasaj/guiport) (native desktop driver).
 vmlab's `abx` transport drives this for web verification.
 
+## Set up with your AI agent
+
+Prefer an AI agent to do the install? Paste this into your AI agent:
+
+```text
+Set me up on abx: https://raw.githubusercontent.com/edihasaj/abx/main/agent-ready.md
+```
+
+Full agent instructions: [agent-ready.md](https://raw.githubusercontent.com/edihasaj/abx/main/agent-ready.md)
+
 ## CI and explicit releases
 
 Development pushes and pull requests validate on hosted Linux. Paid native Mac
